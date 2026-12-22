@@ -1,6 +1,7 @@
 """Provides MainWindow class."""
 
 import os
+import re
 from typing import Any, cast
 
 from PySide6 import QtCore, QtWidgets, QtGui
@@ -10,6 +11,7 @@ from core.logger import get_logger
 from core.npk.enums import NPKEntryFileCategories
 from core.npk.npk_file import NPKFile
 from core.wpk.wpk_file import IDXWPKFile
+from core.wpk.thfb import THDIndex
 from core.npk.class_types import NPKEntry, NPKEntryDataFlags, NPKReadOptions
 from gui.config_manager import ConfigManager
 from gui.models.npk_file_model import NPKFileModel
@@ -297,6 +299,12 @@ class MainWindow(QtWidgets.QMainWindow):
                     lambda v=viewer: self._get_tab_window_for_viewer(v).show()
                 )
 
+            menu.addSeparator()
+            menu.addAction(
+                "Resolve Paths from THFB (.thy)...",
+                self._resolve_paths_from_thy
+            )
+
             return menu
 
         self.menuBar().addMenu(tools_menu())
@@ -485,3 +493,124 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             # This causes all the entries to be read. Making the cancelling not working and stuck the thread.
             self.filter.apply_filter()
+
+    def _resolve_paths_from_thy(self):
+        """Resolve hashed WPK/IDX entry names using a NeoX3 THFB (.thy) table."""
+        archive = self.app.property("npk_file")
+        if archive is None:
+            QtWidgets.QMessageBox.information(
+                self,
+                "No Archive Open",
+                "Please open an .idx / .wpk archive first.",
+            )
+            return
+
+        # Auto-detect sibling ../thd/<stem>.thy if present
+        default_dir = ""
+        base_stem = getattr(archive, "base_stem", "")
+        base_dir = getattr(archive, "base_dir", "")
+        if base_dir and base_stem:
+            cand_thy = os.path.normpath(os.path.join(base_dir, "..", "thd", f"{base_stem}.thy"))
+            if os.path.exists(cand_thy):
+                default_dir = cand_thy
+            else:
+                default_dir = os.path.normpath(os.path.join(base_dir, "..", "thd"))
+
+        thy_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Select THFB (.thy) Table",
+            default_dir,
+            "THFB Table (*.thy);;All Files (*)",
+        )
+        if not thy_path:
+            return
+
+        # Guess mount prefix from stem (e.g. chr_player -> chr/player/)
+        guessed_prefix = f"{base_stem.replace('_', '/')}/" if base_stem.startswith("chr_") else ""
+        mount_prefix, ok = QtWidgets.QInputDialog.getText(
+            self,
+            "Mount Prefix",
+            "Package mount prefix to strip (leave empty if paths are already relative):",
+            text=guessed_prefix,
+        )
+        if not ok:
+            return
+
+        try:
+            thd = THDIndex.from_thy(thy_path, mount_prefix=mount_prefix)
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self, "THFB Error", f"Failed to parse .thy file:\n{exc}")
+            return
+
+        # Auto-harvest candidate paths from game logs + loaded archive text entries
+        path_re = re.compile(r"[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]{2,12}")
+        candidates = set()
+
+        def harvest_text(text: str) -> None:
+            for m in path_re.findall(text):
+                if "/" in m or "\\" in m:
+                    candidates.add(m)
+
+        # 1. Harvest from game root log*.txt files
+        game_root = os.path.normpath(os.path.join(base_dir, "..")) if base_dir else ""
+        if game_root and os.path.isdir(game_root):
+            for fn in os.listdir(game_root):
+                if fn.lower().startswith("log") and fn.lower().endswith(".txt"):
+                    try:
+                        harvest_text(open(os.path.join(game_root, fn), "r", encoding="utf-8", errors="ignore").read())
+                    except Exception:
+                        pass
+
+        # 2. Harvest from already-loaded text/XML/JSON entries (.mtl, .mtg, .gim, .xml, .trackgroup, .animconfig)
+        for entry in getattr(archive, "entries", {}).values():
+            data = getattr(entry, "data", None)
+            if data and len(data) <= 524288 and (data.startswith(b"<") or data.startswith(b"{")):
+                harvest_text(data.decode("utf-8", errors="ignore"))
+
+        # 3. Derive sibling extensions for textures, models, skeletons, and animation configs
+        model_exts = (".gim", ".mesh", ".mtg", ".skeleton", ".skl", ".animconfig", ".trackgroup", ".gis", ".ag")
+        derived = set()
+        for p in candidates:
+            low = p.lower()
+            if low.endswith(".tga"):
+                derived.add(p[:-4] + ".dds")
+            elif low.endswith((".gim", ".mesh", ".mtg")):
+                stem = p.rsplit(".", 1)[0]
+                for ext in model_exts:
+                    derived.add(stem + ext)
+        candidates.update(derived)
+
+        name_map = thd.build_name_map(candidates)
+        if not name_map:
+            QtWidgets.QMessageBox.information(
+                self,
+                "No Matches",
+                f"Checked {len(candidates)} candidate paths against {len(thd)} .thy entries, but found 0 matches.\n"
+                f"Check that the mount prefix ('{mount_prefix}') matches the archive.",
+            )
+            return
+
+        # Apply resolved names to matching archive entries (both index and loaded entry)
+        matched_entries = 0
+        loaded_entries = getattr(archive, "entries", {})
+        for i, idx_obj in enumerate(archive.indices):
+            raw_hex = getattr(idx_obj, "raw_hash_hex", "") or str(idx_obj.filename).split(".", 1)[0]
+            resolved = name_map.get(raw_hex)
+            if resolved:
+                idx_obj.filename = resolved
+                if i in loaded_entries:
+                    loaded_entries[i].filename = resolved
+                matched_entries += 1
+
+        # Refresh file list model cache
+        model = cast(NPKFileModel, self.list_widget.model())
+        if hasattr(model, "_file_names_cache"):
+            model._file_names_cache.clear()
+        self.list_widget.refresh_npk_file()
+        self.filter.apply_filter()
+
+        QtWidgets.QMessageBox.information(
+            self,
+            "Paths Resolved",
+            f"Resolved {matched_entries} archive entries (from {len(name_map)} .thy matches out of {len(candidates)} candidate paths).",
+        )
